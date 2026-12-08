@@ -1,4 +1,4 @@
-"""Document loading, chunking, and LangChain retrieval helpers for RAG."""
+"""Document loading, chunking, persistence, and LangChain retrieval helpers for RAG."""
 
 from __future__ import annotations
 
@@ -6,12 +6,14 @@ import hashlib
 import io
 import math
 import re
+import shutil
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from langchain_chroma import Chroma
 from langchain_core.callbacks import CallbackManagerForRetrieverRun
 from langchain_core.documents import Document
 from langchain_core.retrievers import BaseRetriever
@@ -21,8 +23,11 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 from pydantic import Field
 from pypdf import PdfReader
 
+from ollama_qa.services.rag_store import SQLiteChunkStore
+
 SUPPORTED_EXTENSIONS = {".txt", ".md", ".csv", ".json", ".pdf"}
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
+_CHROMA_COLLECTION_NAME = "ollama_qa_docs"
 
 
 def _tokenize(text: str) -> list[str]:
@@ -113,6 +118,15 @@ class IndexedCorpus:
     retriever: BaseRetriever
 
 
+def compute_file_fingerprint(filename: str, raw_bytes: bytes) -> str:
+    """Compute a SHA-256 fingerprint for a single file's name and contents."""
+    hasher = hashlib.sha256()
+    hasher.update(filename.encode("utf-8"))
+    hasher.update(b"\x00")
+    hasher.update(raw_bytes)
+    return hasher.hexdigest()
+
+
 def compute_uploads_fingerprint(files: Sequence[tuple[str, bytes]]) -> str:
     """Compute a stable SHA-256 fingerprint for uploaded file names and contents."""
     hasher = hashlib.sha256()
@@ -180,9 +194,15 @@ def build_retriever(
     embedding_model: str = "",
     auth_headers: Mapping[str, str] | None = None,
     k: int = 4,
+    persist_directory: str | Path | None = None,
+    new_chunks: Sequence[Document] | None = None,
+    new_chunk_ids: Sequence[str] | None = None,
 ) -> tuple[BaseRetriever, str]:
-    """Build a retriever using Ollama embeddings if configured, or Local BM25."""
+    """Build a retriever using Chroma/Ollama embeddings if configured, or Local BM25."""
     cleaned_embed_model = embedding_model.strip()
+    is_persistent = persist_directory is not None
+    bm25_base_label = "Local BM25 (SQLite persisted)" if is_persistent else "Local BM25"
+
     if cleaned_embed_model:
         client_kwargs = {"headers": dict(auth_headers)} if auth_headers else {}
         try:
@@ -191,21 +211,41 @@ def build_retriever(
                 base_url=base_url,
                 client_kwargs=client_kwargs,
             )
+            effective_k = min(k, max(1, len(chunks)))
+            if persist_directory is not None:
+                persist_path = Path(persist_directory)
+                persist_path.mkdir(parents=True, exist_ok=True)
+                vector_store = Chroma(
+                    collection_name=_CHROMA_COLLECTION_NAME,
+                    embedding_function=embeddings,
+                    persist_directory=str(persist_path),
+                )
+                if new_chunks:
+                    ids = list(new_chunk_ids) if new_chunk_ids else None
+                    vector_store.add_documents(list(new_chunks), ids=ids)
+                elif chunks and vector_store._collection.count() == 0:
+                    vector_store.add_documents(list(chunks))
+
+                return (
+                    vector_store.as_retriever(search_kwargs={"k": effective_k}),
+                    f"Chroma ({cleaned_embed_model})",
+                )
+
             vector_store = InMemoryVectorStore.from_documents(
                 list(chunks),
                 embedding=embeddings,
             )
             return (
-                vector_store.as_retriever(search_kwargs={"k": k}),
+                vector_store.as_retriever(search_kwargs={"k": effective_k}),
                 f"Ollama embeddings ({cleaned_embed_model})",
             )
         except Exception as exc:  # noqa: BLE001
             return (
                 LocalBM25Retriever(documents=list(chunks), k=k),
-                f"Local BM25 (Ollama embeddings unavailable: {exc})",
+                f"{bm25_base_label} (Ollama embeddings unavailable: {exc})",
             )
 
-    return LocalBM25Retriever(documents=list(chunks), k=k), "Local BM25"
+    return LocalBM25Retriever(documents=list(chunks), k=k), bm25_base_label
 
 
 def index_uploaded_files(
@@ -218,7 +258,7 @@ def index_uploaded_files(
     chunk_overlap: int = 120,
     top_k: int = 4,
 ) -> IndexedCorpus:
-    """Parse, chunk, and index uploaded files into a ready-to-query corpus."""
+    """Parse, chunk, and index uploaded files in memory into a ready-to-query corpus."""
     all_docs: list[Document] = []
     file_names: list[str] = []
     for filename, raw_bytes in files:
@@ -244,6 +284,114 @@ def index_uploaded_files(
         backend_label=backend_label,
         retriever=retriever,
     )
+
+
+def ingest_and_persist_files(
+    files: Sequence[tuple[str, bytes]],
+    *,
+    db_path: str | Path,
+    persist_directory: str | Path,
+    base_url: str,
+    embedding_model: str = "",
+    auth_headers: Mapping[str, str] | None = None,
+    chunk_size: int = 800,
+    chunk_overlap: int = 120,
+    top_k: int = 4,
+) -> tuple[IndexedCorpus | None, int]:
+    """Persist new uploads to SQLite (and Chroma when enabled) and return the corpus."""
+    store = SQLiteChunkStore(db_path)
+    newly_added_count = 0
+    new_chunks_for_chroma: list[Document] = []
+    new_ids_for_chroma: list[str] = []
+
+    for filename, raw_bytes in files:
+        file_fp = compute_file_fingerprint(filename, raw_bytes)
+        if store.has_fingerprint(file_fp):
+            continue
+
+        extracted_docs = extract_documents_from_bytes(filename, raw_bytes)
+        doc_chunks = split_documents(
+            extracted_docs,
+            chunk_size=chunk_size,
+            chunk_overlap=chunk_overlap,
+        )
+        store.save_document(file_fp, filename, doc_chunks)
+        newly_added_count += 1
+        for idx, chunk in enumerate(doc_chunks, start=1):
+            new_chunks_for_chroma.append(chunk)
+            new_ids_for_chroma.append(f"{file_fp}:{idx}")
+
+    stored_docs = store.list_documents()
+    if not stored_docs:
+        return None, 0
+
+    all_chunks = store.load_all_chunks()
+    retriever, backend_label = build_retriever(
+        all_chunks,
+        base_url=base_url,
+        embedding_model=embedding_model,
+        auth_headers=auth_headers,
+        k=top_k,
+        persist_directory=persist_directory,
+        new_chunks=new_chunks_for_chroma,
+        new_chunk_ids=new_ids_for_chroma,
+    )
+    corpus = IndexedCorpus(
+        fingerprint=store.corpus_fingerprint(),
+        file_names=tuple(doc.filename for doc in stored_docs),
+        chunk_count=len(all_chunks),
+        backend_label=backend_label,
+        retriever=retriever,
+    )
+    return corpus, newly_added_count
+
+
+def load_persisted_corpus(
+    *,
+    db_path: str | Path,
+    persist_directory: str | Path,
+    base_url: str,
+    embedding_model: str = "",
+    auth_headers: Mapping[str, str] | None = None,
+    top_k: int = 4,
+) -> IndexedCorpus | None:
+    """Reload a previously persisted RAG corpus from SQLite/Chroma on disk."""
+    store = SQLiteChunkStore(db_path)
+    stored_docs = store.list_documents()
+    if not stored_docs:
+        return None
+
+    all_chunks = store.load_all_chunks()
+    if not all_chunks:
+        return None
+
+    retriever, backend_label = build_retriever(
+        all_chunks,
+        base_url=base_url,
+        embedding_model=embedding_model,
+        auth_headers=auth_headers,
+        k=top_k,
+        persist_directory=persist_directory,
+    )
+    return IndexedCorpus(
+        fingerprint=store.corpus_fingerprint(),
+        file_names=tuple(doc.filename for doc in stored_docs),
+        chunk_count=len(all_chunks),
+        backend_label=backend_label,
+        retriever=retriever,
+    )
+
+
+def clear_persisted_corpus(
+    *,
+    db_path: str | Path,
+    persist_directory: str | Path,
+) -> None:
+    """Clear all persisted RAG documents from SQLite and Chroma storage."""
+    SQLiteChunkStore(db_path).clear()
+    persist_path = Path(persist_directory)
+    if persist_path.exists():
+        shutil.rmtree(persist_path, ignore_errors=True)
 
 
 def format_context(documents: Sequence[Document]) -> str:
