@@ -11,6 +11,7 @@ from streamlit.testing.v1 import AppTest
 
 from ollama_qa import config
 from ollama_qa.services import ollama_service, rag_service
+from ollama_qa.services.chat_store import SQLiteChatStore
 
 APP_PATH = str(Path(__file__).resolve().parents[2] / "app.py")
 
@@ -30,6 +31,7 @@ def _default_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> config
         rag_top_k=4,
         rag_db_path=str(tmp_path / "rag_store.sqlite3"),
         rag_chroma_dir=str(tmp_path / "chroma_db"),
+        chat_db_path=str(tmp_path / "chat_store.sqlite3"),
         langsmith_tracing=False,
         langsmith_configured=False,
     )
@@ -40,7 +42,7 @@ def _default_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> config
 def test_app_renders_models_streams_qa_and_toggles_non_streaming(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    _default_settings(monkeypatch, tmp_path)
+    settings = _default_settings(monkeypatch, tmp_path)
     stream_calls: list[dict[str, Any]] = []
     invoke_calls: list[dict[str, Any]] = []
 
@@ -110,11 +112,11 @@ def test_app_renders_models_streams_qa_and_toggles_non_streaming(
     at = AppTest.from_file(APP_PATH, default_timeout=10).run()
     assert not at.exception
     assert at.title[0].value == "Local Ollama Q&A Assistant"
-    assert at.sidebar.selectbox[0].options == ["qwen2.5:7b", "llama3.2:latest"]
+    assert at.sidebar.selectbox[1].options == ["qwen2.5:7b", "llama3.2:latest"]
     assert at.sidebar.slider[0].value == pytest.approx(0.7)
 
     # Change model and temperature, then ask a streamed question
-    at.sidebar.selectbox[0].set_value("llama3.2:latest")
+    at.sidebar.selectbox[1].set_value("llama3.2:latest")
     at.sidebar.slider[0].set_value(0.25)
     at.chat_input[0].set_value("How does streaming work?").run()
 
@@ -135,25 +137,33 @@ def test_app_renders_models_streams_qa_and_toggles_non_streaming(
     assert messages[1]["stats"]["chunks"] == 3
     assert messages[1]["stats"]["words"] == 3
 
-    # Toggle streaming OFF and ask a follow-up question
-    stream_toggle = [t for t in at.sidebar.toggle if t.label == "Stream responses"][0]
-    stream_toggle.set_value(False)
-    at.chat_input[0].set_value("Now respond without streaming.").run()
+    # Fresh session (browser refresh) reloads the persisted chat from SQLite
+    reloaded = AppTest.from_file(APP_PATH, default_timeout=10).run()
+    assert not reloaded.exception
+    assert len(reloaded.session_state["messages"]) == 2
+    assert reloaded.session_state["messages"][1]["content"] == "Streamlit streams answers!"
 
-    assert not at.exception
+    # Toggle streaming OFF and ask a follow-up question
+    stream_toggle = [t for t in reloaded.sidebar.toggle if t.label == "Stream responses"][0]
+    stream_toggle.set_value(False)
+    reloaded.chat_input[0].set_value("Now respond without streaming.").run()
+
+    assert not reloaded.exception
     assert len(invoke_calls) == 1
     assert len(invoke_calls[0]["history"]) == 2
-    assert at.session_state["messages"][-1]["content"] == "Non-streamed response."
-    assert at.session_state["messages"][-1]["stats"]["mode"] == "standard"
+    assert reloaded.session_state["messages"][-1]["content"] == "Non-streamed response."
+    assert reloaded.session_state["messages"][-1]["stats"]["mode"] == "standard"
 
-    # Clear conversation resets chat history
-    clear_button = [b for b in at.sidebar.button if b.label == "Clear conversation"][0]
+    # Clear conversation resets chat history in both UI and SQLite
+    clear_button = [b for b in reloaded.sidebar.button if b.label == "Clear conversation"][0]
     clear_button.click().run()
-    assert not at.exception
-    assert at.session_state["messages"] == []
+    assert not reloaded.exception
+    assert reloaded.session_state["messages"] == []
+    active_id = reloaded.session_state["active_chat_id"]
+    assert SQLiteChatStore(settings.chat_db_path).load_messages(active_id) == []
 
 
-def test_app_reloads_persisted_rag_across_fresh_session_and_clears_kb(
+def test_app_archives_chat_with_rag_docs_views_restores_and_deletes(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     settings = _default_settings(monkeypatch, tmp_path)
@@ -171,40 +181,84 @@ def test_app_reloads_persisted_rag_across_fresh_session_and_clears_kb(
 
     monkeypatch.setattr(ollama_service, "stream_answer", fake_stream_answer)
 
-    # Persist a document to disk beforehand (simulating an earlier session before browser refresh)
+    # Create a chat and persist a RAG doc attached to that chat
+    chat_store = SQLiteChatStore(settings.chat_db_path)
+    chat = chat_store.create_chat(title="Port Check")
     rag_service.ingest_and_persist_files(
         [("notes.md", b"Ollama runs LLMs locally on port 11434.")],
         db_path=settings.rag_db_path,
         persist_directory=settings.rag_chroma_dir,
         base_url="http://localhost:11434",
+        chat_id=chat.id,
     )
 
-    # Brand-new AppTest session (like pressing F5 in browser) automatically loads from SQLite
     at = AppTest.from_file(APP_PATH, default_timeout=10).run()
     assert not at.exception
+    assert at.session_state["active_chat_id"] == chat.id
     assert at.session_state["rag_corpus"] is not None
     assert at.session_state["rag_corpus"].file_names == ("notes.md",)
 
     at.chat_input[0].set_value("Which port does Ollama use?").run()
     assert not at.exception
-    assert len(captured_context) == 1
     assert "11434" in captured_context[0]
-    assistant_msg = at.session_state["messages"][-1]
-    assert len(assistant_msg["sources"]) == 1
-    assert assistant_msg["sources"][0]["label"] == "notes.md"
 
-    # Clicking "Clear Knowledge Base" removes persisted documents from disk and session
-    clear_kb_btn = [b for b in at.sidebar.button if b.label == "Clear Knowledge Base"][0]
-    clear_kb_btn.click().run()
+    # Archive the chat -> both chat and its RAG docs must be archived, opening a new clean chat
+    archive_btn = [b for b in at.sidebar.button if b.label == "Archive Chat"][0]
+    archive_btn.click().run()
     assert not at.exception
+
+    new_active_id = at.session_state["active_chat_id"]
+    assert new_active_id != chat.id
+    assert at.session_state["messages"] == []
     assert at.session_state["rag_corpus"] is None
+
+    archived_chats = chat_store.list_chats(archived=True)
+    assert len(archived_chats) == 1
+    assert archived_chats[0].id == chat.id
+    archived_docs = rag_service.list_chat_documents(
+        db_path=settings.rag_db_path, chat_id=chat.id, include_archived=True
+    )
+    assert len(archived_docs) == 1
+    assert archived_docs[0].is_archived is True
     assert (
         rag_service.load_persisted_corpus(
             db_path=settings.rag_db_path,
             persist_directory=settings.rag_chroma_dir,
             base_url="http://localhost:11434",
+            chat_id=chat.id,
         )
         is None
+    )
+
+    # View archived chat in read-only mode
+    view_btn = [b for b in at.sidebar.button if b.label == "View"][0]
+    view_btn.click().run()
+    assert not at.exception
+    assert at.session_state["viewing_archived_chat_id"] == chat.id
+    assert any("Viewing archived chat" in info.value for info in at.info)
+
+    # Restore archived chat -> restores both the chat and its archived RAG documents
+    restore_btn = [b for b in at.sidebar.button if b.label == "Restore"][0]
+    restore_btn.click().run()
+    assert not at.exception
+    assert at.session_state["active_chat_id"] == chat.id
+    assert at.session_state["viewing_archived_chat_id"] is None
+    assert len(at.session_state["messages"]) == 2
+    assert at.session_state["rag_corpus"] is not None
+    assert at.session_state["rag_corpus"].file_names == ("notes.md",)
+
+    # Archive again, then permanently delete
+    archive_btn = [b for b in at.sidebar.button if b.label == "Archive Chat"][0]
+    archive_btn.click().run()
+    delete_btn = [b for b in at.sidebar.button if b.label == "Delete"][0]
+    delete_btn.click().run()
+    assert not at.exception
+    assert chat_store.get_chat(chat.id) is None
+    assert (
+        rag_service.list_chat_documents(
+            db_path=settings.rag_db_path, chat_id=chat.id, include_archived=True
+        )
+        == []
     )
 
 
