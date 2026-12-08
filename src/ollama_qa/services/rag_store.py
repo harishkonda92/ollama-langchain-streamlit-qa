@@ -292,6 +292,24 @@ class SQLiteChunkStore:
             )
         return cursor.rowcount
 
+    def count_documents_by_chat(
+        self,
+        *,
+        include_archived: bool = False,
+    ) -> dict[str, int]:
+        """Return a mapping of ``chat_id`` to persisted document count."""
+        where_clause = "" if include_archived else "WHERE is_archived = 0"
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT chat_id, COUNT(*)
+                FROM rag_documents
+                {where_clause}
+                GROUP BY chat_id
+                """
+            ).fetchall()
+        return {str(row[0]): int(row[1]) for row in rows}
+
     def clear(self, chat_id: str | None = None) -> None:
         """Remove persisted documents and chunks for ``chat_id`` (or all if None)."""
         with self._connect() as conn:
