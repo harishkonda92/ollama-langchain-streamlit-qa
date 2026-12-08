@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ollama-qa-assistant"
+version = "0.1.0"
+description = "LangChain + Streamlit Q&A assistant backed by local Ollama models with RAG and streaming."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "streamlit>=1.68.0",
+    "langchain-ollama>=1.2.0",
+    "langchain-core>=1.9.1",
+    "langchain-text-splitters>=1.2.0",
+    "python-dotenv>=1.2.0",
+    "pypdf>=7.3.0",
+    "httpx>=0.29.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=9.2.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
