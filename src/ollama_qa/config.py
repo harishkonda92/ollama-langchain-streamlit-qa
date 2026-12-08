@@ -18,6 +18,8 @@ DEFAULT_REQUEST_TIMEOUT = 3.0
 DEFAULT_RAG_CHUNK_SIZE = 800
 DEFAULT_RAG_CHUNK_OVERLAP = 120
 DEFAULT_RAG_TOP_K = 4
+DEFAULT_RAG_DB_PATH = "./rag_store.sqlite3"
+DEFAULT_RAG_CHROMA_DIR = "./chroma_db"
 
 
 def _parse_bool(raw: str | None, default: bool) -> bool:
@@ -94,6 +96,8 @@ class AppSettings:
     rag_chunk_size: int
     rag_chunk_overlap: int
     rag_top_k: int
+    rag_db_path: str
+    rag_chroma_dir: str
     langsmith_tracing: bool
     langsmith_configured: bool
 
@@ -129,6 +133,8 @@ def load_settings(env_path: str | Path | None = None) -> AppSettings:
         minimum=0,
         maximum=max(0, chunk_size - 1),
     )
+    rag_db_path = (os.getenv("RAG_DB_PATH") or "").strip() or DEFAULT_RAG_DB_PATH
+    rag_chroma_dir = (os.getenv("RAG_CHROMA_DIR") or "").strip() or DEFAULT_RAG_CHROMA_DIR
 
     return AppSettings(
         ollama_base_url=normalize_base_url(os.getenv("OLLAMA_BASE_URL")),
@@ -152,6 +158,8 @@ def load_settings(env_path: str | Path | None = None) -> AppSettings:
         rag_chunk_size=chunk_size,
         rag_chunk_overlap=chunk_overlap,
         rag_top_k=_parse_int(os.getenv("RAG_TOP_K"), DEFAULT_RAG_TOP_K, minimum=1, maximum=12),
+        rag_db_path=rag_db_path,
+        rag_chroma_dir=rag_chroma_dir,
         langsmith_tracing=_parse_bool(os.getenv("LANGSMITH_TRACING"), False),
         langsmith_configured=bool(langsmith_key),
     )
