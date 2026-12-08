@@ -1,4 +1,4 @@
-"""Sidebar configuration, chat management, archiving, and RAG upload controls."""
+"""Sidebar configuration, chat list, archiving, and RAG upload controls."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from ollama_qa.config import AppSettings, normalize_base_url
 from ollama_qa.services import rag_service
 from ollama_qa.services.rag_service import IndexedCorpus
 from ollama_qa.ui.state import (
-    archive_active_chat,
+    archive_chat,
     clear_active_chat_messages,
     clear_rag_knowledge_base,
     create_new_chat,
@@ -18,7 +18,7 @@ from ollama_qa.ui.state import (
     get_chat_store,
     load_models,
     restore_archived_chat,
-    switch_active_chat,
+    select_chat,
     sync_rag_uploads,
 )
 
@@ -38,44 +38,48 @@ class SidebarSelection:
 
 
 def _render_chat_section(settings: AppSettings) -> tuple[str, str]:
-    """Render active chat switcher, New/Archive buttons, and Archived Chats browser."""
+    """Render New Chat button, active chat list with archive buttons, and archive drawer."""
     chat_store = get_chat_store(settings)
     active_chats = chat_store.list_chats(archived=False)
     active_by_id = {chat.id: chat for chat in active_chats}
     current_id = str(st.session_state.active_chat_id)
+    viewing_archived = bool(st.session_state.get("viewing_archived_chat_id"))
 
     st.header("Conversations")
-    if active_chats:
-        if st.session_state.pop("sync_chat_selector", False) or (
-            "active_chat_selector" in st.session_state
-            and st.session_state.active_chat_selector not in active_by_id
-        ):
-            st.session_state.active_chat_selector = current_id
+    if st.button("+ New Chat", use_container_width=True, type="primary"):
+        create_new_chat(settings)
+        st.rerun()
 
-        selected_id = st.selectbox(
-            "Active Chat",
-            options=[chat.id for chat in active_chats],
-            index=[chat.id for chat in active_chats].index(current_id)
-            if current_id in active_by_id
-            else 0,
-            format_func=lambda cid: (
-                f"{active_by_id[cid].title} ({active_by_id[cid].message_count})"
-            ),
-            key="active_chat_selector",
-        )
-        if selected_id != current_id:
-            switch_active_chat(selected_id)
-            st.rerun()
+    doc_counts = rag_service.count_documents_by_chat(
+        db_path=settings.rag_db_path,
+        include_archived=False,
+    )
 
-    col_new, col_archive = st.columns(2)
-    with col_new:
-        if st.button("New Chat", use_container_width=True):
-            create_new_chat(settings)
-            st.rerun()
-    with col_archive:
-        if st.button("Archive Chat", use_container_width=True):
-            archive_active_chat(settings)
-            st.rerun()
+    for chat in active_chats:
+        is_current = chat.id == current_id and not viewing_archived
+        doc_count = doc_counts.get(chat.id, 0)
+        doc_badge = f" • 📄 {doc_count}" if doc_count > 0 else ""
+        label = f"{chat.title} ({chat.message_count}){doc_badge}"
+
+        col_title, col_archive = st.columns([4, 1], vertical_alignment="center")
+        with col_title:
+            if st.button(
+                label,
+                key=f"select_chat_{chat.id}",
+                type="primary" if is_current else "secondary",
+                use_container_width=True,
+            ):
+                select_chat(chat.id, settings)
+                st.rerun()
+        with col_archive:
+            if st.button(
+                "🗄️",
+                key=f"archive_chat_{chat.id}",
+                help=f"Archive '{chat.title}' and its RAG documents",
+                use_container_width=True,
+            ):
+                archive_chat(chat.id, settings)
+                st.rerun()
 
     archived_chats = chat_store.list_chats(archived=True)
     with st.expander(f"Archived Chats ({len(archived_chats)})", expanded=False):
@@ -88,6 +92,7 @@ def _render_chat_section(settings: AppSettings) -> tuple[str, str]:
                 and st.session_state.archived_chat_selector not in archived_by_id
             ):
                 del st.session_state["archived_chat_selector"]
+
             selected_archived_id = st.selectbox(
                 "Archived conversation",
                 options=[chat.id for chat in archived_chats],
@@ -132,6 +137,51 @@ def render_sidebar(settings: AppSettings) -> SidebarSelection:
         active_chat_id, active_chat_title = _render_chat_section(settings)
 
         st.divider()
+        st.subheader("Knowledge Base (RAG)")
+        uploader_key = f"rag_uploader_{st.session_state.rag_uploader_version}"
+        uploaded_files = st.file_uploader(
+            "Upload documents",
+            type=["pdf", "txt", "md", "csv", "json"],
+            accept_multiple_files=True,
+            key=uploader_key,
+            help="Uploaded files are persisted per chat and archived with the chat.",
+        )
+        normalized_url = normalize_base_url(
+            str(st.session_state.get("ollama_base_url") or settings.ollama_base_url)
+        )
+        sync_rag_uploads(
+            uploaded_files,
+            chat_id=active_chat_id,
+            base_url=normalized_url,
+            settings=settings,
+        )
+
+        rag_error: str | None = st.session_state.rag_error
+        rag_corpus: IndexedCorpus | None = st.session_state.rag_corpus
+        if rag_error:
+            st.error(f"Document indexing failed: {rag_error}")
+        elif rag_corpus is not None:
+            st.success(
+                f"Indexed {len(rag_corpus.file_names)} file(s) • "
+                f"{rag_corpus.chunk_count} chunks"
+            )
+            st.caption("Files: " + ", ".join(f"`{name}`" for name in rag_corpus.file_names))
+            st.caption(f"Retriever: {rag_corpus.backend_label}")
+        else:
+            st.caption("No documents in this chat's knowledge base.")
+
+        rag_enabled = st.toggle(
+            "Use uploaded docs in Q&A",
+            key="rag_enabled",
+            disabled=rag_corpus is None,
+        )
+
+        if rag_corpus is not None:
+            if st.button("Clear Knowledge Base", use_container_width=True):
+                clear_rag_knowledge_base(settings, chat_id=active_chat_id)
+                st.rerun()
+
+        st.divider()
         st.header("Model & Settings")
 
         base_url = st.text_input(
@@ -139,6 +189,7 @@ def render_sidebar(settings: AppSettings) -> SidebarSelection:
             key="ollama_base_url",
             help="URL where your local Ollama server is listening (default loaded from .env).",
         )
+        normalized_url = normalize_base_url(base_url)
 
         if settings.has_ollama_api_key or settings.langsmith_configured:
             env_badges: list[str] = []
@@ -205,47 +256,6 @@ def render_sidebar(settings: AppSettings) -> SidebarSelection:
                 key="system_prompt",
                 height=110,
             )
-
-        st.divider()
-        st.subheader("Knowledge Base (RAG)")
-        uploader_key = f"rag_uploader_{st.session_state.rag_uploader_version}"
-        uploaded_files = st.file_uploader(
-            "Upload documents",
-            type=["pdf", "txt", "md", "csv", "json"],
-            accept_multiple_files=True,
-            key=uploader_key,
-            help="Uploaded files are persisted per chat and archived with the chat.",
-        )
-        normalized_url = normalize_base_url(base_url)
-        sync_rag_uploads(
-            uploaded_files,
-            chat_id=active_chat_id,
-            base_url=normalized_url,
-            settings=settings,
-        )
-
-        rag_error: str | None = st.session_state.rag_error
-        rag_corpus: IndexedCorpus | None = st.session_state.rag_corpus
-        if rag_error:
-            st.error(f"Document indexing failed: {rag_error}")
-        elif rag_corpus is not None:
-            st.success(
-                f"Indexed {len(rag_corpus.file_names)} file(s) • "
-                f"{rag_corpus.chunk_count} chunks"
-            )
-            st.caption("Files: " + ", ".join(f"`{name}`" for name in rag_corpus.file_names))
-            st.caption(f"Retriever: {rag_corpus.backend_label}")
-
-        rag_enabled = st.toggle(
-            "Use uploaded docs in Q&A",
-            key="rag_enabled",
-            disabled=rag_corpus is None,
-        )
-
-        if rag_corpus is not None:
-            if st.button("Clear Knowledge Base", use_container_width=True):
-                clear_rag_knowledge_base(settings, chat_id=active_chat_id)
-                st.rerun()
 
         st.divider()
         if st.button("Clear conversation", use_container_width=True):
