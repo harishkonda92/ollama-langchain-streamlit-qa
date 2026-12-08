@@ -182,3 +182,83 @@ def test_chroma_persistence_with_embeddings(
 
     rag_service.clear_persisted_corpus(db_path=db_path, persist_directory=chroma_dir)
     assert not chroma_dir.exists()
+
+
+def test_rag_service_chat_archiving_and_isolation(tmp_path: Path) -> None:
+    db_path = tmp_path / "rag_store.sqlite3"
+    chroma_dir = tmp_path / "chroma_db"
+
+    rag_service.ingest_and_persist_files(
+        [("alpha.txt", b"Alpha chat secret info")],
+        db_path=db_path,
+        persist_directory=chroma_dir,
+        base_url="http://localhost:11434",
+        chat_id="chat-alpha",
+    )
+    rag_service.ingest_and_persist_files(
+        [("beta.txt", b"Beta chat info")],
+        db_path=db_path,
+        persist_directory=chroma_dir,
+        base_url="http://localhost:11434",
+        chat_id="chat-beta",
+    )
+
+    assert rag_service.archive_chat_corpus(db_path=db_path, chat_id="chat-alpha") == 1
+    assert (
+        rag_service.load_persisted_corpus(
+            db_path=db_path,
+            persist_directory=chroma_dir,
+            base_url="http://localhost:11434",
+            chat_id="chat-alpha",
+        )
+        is None
+    )
+    archived_docs = rag_service.list_chat_documents(
+        db_path=db_path, chat_id="chat-alpha", include_archived=True
+    )
+    assert [d.filename for d in archived_docs] == ["alpha.txt"]
+    assert archived_docs[0].is_archived is True
+
+    # Beta chat remains active
+    beta_corpus = rag_service.load_persisted_corpus(
+        db_path=db_path,
+        persist_directory=chroma_dir,
+        base_url="http://localhost:11434",
+        chat_id="chat-beta",
+    )
+    assert beta_corpus is not None
+    assert beta_corpus.file_names == ("beta.txt",)
+
+    # Unarchive Alpha chat restores its RAG corpus
+    assert rag_service.unarchive_chat_corpus(db_path=db_path, chat_id="chat-alpha") == 1
+    restored_alpha = rag_service.load_persisted_corpus(
+        db_path=db_path,
+        persist_directory=chroma_dir,
+        base_url="http://localhost:11434",
+        chat_id="chat-alpha",
+    )
+    assert restored_alpha is not None
+    assert restored_alpha.file_names == ("alpha.txt",)
+
+    # Scoped clear deletes only Alpha
+    rag_service.clear_persisted_corpus(
+        db_path=db_path, persist_directory=chroma_dir, chat_id="chat-alpha"
+    )
+    assert (
+        rag_service.load_persisted_corpus(
+            db_path=db_path,
+            persist_directory=chroma_dir,
+            base_url="http://localhost:11434",
+            chat_id="chat-alpha",
+        )
+        is None
+    )
+    assert (
+        rag_service.load_persisted_corpus(
+            db_path=db_path,
+            persist_directory=chroma_dir,
+            base_url="http://localhost:11434",
+            chat_id="chat-beta",
+        )
+        is not None
+    )
