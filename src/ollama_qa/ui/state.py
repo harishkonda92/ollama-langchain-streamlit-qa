@@ -75,10 +75,51 @@ def init_session_state(settings: AppSettings) -> None:
         st.session_state.loaded_chat_id = active_chat_id
 
 
+def auto_name_chat(chat_id: str, settings: AppSettings) -> None:
+    """Generate and save a meaningful title for ``chat_id`` if not yet auto-named."""
+    chat_store = get_chat_store(settings)
+    session = chat_store.get_chat(chat_id)
+    if session is None or session.is_auto_named:
+        return
+
+    messages = chat_store.load_messages(chat_id)
+    docs = rag_service.list_chat_documents(
+        db_path=settings.rag_db_path,
+        chat_id=chat_id,
+        include_archived=True,
+    )
+    if not messages and not docs:
+        return
+
+    model = str(
+        st.session_state.get("selected_model")
+        or st.session_state.get("custom_model")
+        or settings.default_model
+        or ""
+    ).strip()
+    base_url = normalize_base_url(
+        str(st.session_state.get("ollama_base_url") or settings.ollama_base_url)
+    )
+
+    generated = ollama_service.generate_chat_title(
+        messages,
+        doc_names=[doc.filename for doc in docs],
+        model=model,
+        base_url=base_url,
+        auth_headers=settings.auth_headers(),
+    )
+    if generated:
+        chat_store.rename_chat(
+            chat_id,
+            generated,
+            mark_auto_named=True,
+            preserve_updated_at=True,
+        )
+
+
 def switch_active_chat(chat_id: str) -> None:
     """Switch session pointers to ``chat_id`` and force message/RAG reload."""
     st.session_state.active_chat_id = chat_id
-    st.session_state.sync_chat_selector = True
     st.session_state.loaded_chat_id = None
     st.session_state.viewing_archived_chat_id = None
     st.session_state.rag_corpus = None
@@ -90,8 +131,20 @@ def switch_active_chat(chat_id: str) -> None:
     ) + 1
 
 
+def select_chat(chat_id: str, settings: AppSettings) -> None:
+    """Auto-name the previous active chat if needed, then switch to ``chat_id``."""
+    previous_id = str(st.session_state.get("active_chat_id") or "")
+    if previous_id and previous_id != chat_id:
+        auto_name_chat(previous_id, settings)
+    switch_active_chat(chat_id)
+
+
 def create_new_chat(settings: AppSettings) -> str:
-    """Create a new active chat in SQLite and make it active."""
+    """Auto-name and preserve the previous chat, then create a new active chat."""
+    previous_id = str(st.session_state.get("active_chat_id") or "")
+    if previous_id:
+        auto_name_chat(previous_id, settings)
+
     new_chat = get_chat_store(settings).create_chat()
     switch_active_chat(new_chat.id)
     st.session_state.messages = []
@@ -99,21 +152,31 @@ def create_new_chat(settings: AppSettings) -> str:
     return new_chat.id
 
 
-def archive_active_chat(settings: AppSettings) -> str:
-    """Archive the active chat and all of its RAG documents, then open next/new chat."""
-    chat_id = str(st.session_state.active_chat_id)
+def archive_chat(chat_id: str, settings: AppSettings) -> None:
+    """Archive ``chat_id`` and all of its RAG documents."""
+    auto_name_chat(chat_id, settings)
     chat_store = get_chat_store(settings)
     chat_store.archive_chat(chat_id)
     rag_service.archive_chat_corpus(db_path=settings.rag_db_path, chat_id=chat_id)
 
-    remaining = chat_store.list_chats(archived=False)
-    next_chat = remaining[0] if remaining else chat_store.create_chat()
-    switch_active_chat(next_chat.id)
-    return next_chat.id
+    if str(st.session_state.get("active_chat_id")) == chat_id:
+        remaining = chat_store.list_chats(archived=False)
+        next_chat = remaining[0] if remaining else chat_store.create_chat()
+        switch_active_chat(next_chat.id)
+
+
+def archive_active_chat(settings: AppSettings) -> str:
+    """Archive the currently active chat and return the next active chat ID."""
+    chat_id = str(st.session_state.active_chat_id)
+    archive_chat(chat_id, settings)
+    return str(st.session_state.active_chat_id)
 
 
 def restore_archived_chat(chat_id: str, settings: AppSettings) -> None:
     """Restore an archived chat and its archived RAG documents back to active."""
+    previous_id = str(st.session_state.get("active_chat_id") or "")
+    if previous_id and previous_id != chat_id:
+        auto_name_chat(previous_id, settings)
     get_chat_store(settings).unarchive_chat(chat_id)
     rag_service.unarchive_chat_corpus(db_path=settings.rag_db_path, chat_id=chat_id)
     switch_active_chat(chat_id)
