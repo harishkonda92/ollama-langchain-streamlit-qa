@@ -1,4 +1,4 @@
-"""SQLite persistence layer for uploaded RAG document chunks and metadata."""
+"""SQLite persistence layer for chat-scoped active and archived RAG document chunks."""
 
 from __future__ import annotations
 
@@ -11,6 +11,12 @@ from pathlib import Path
 
 from langchain_core.documents import Document
 
+DEFAULT_CHAT_ID = "default"
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
 
 @dataclass(frozen=True)
 class StoredDocument:
@@ -20,10 +26,13 @@ class StoredDocument:
     filename: str
     chunk_count: int
     created_at: str
+    chat_id: str = DEFAULT_CHAT_ID
+    is_archived: bool = False
+    archived_at: str | None = None
 
 
 class SQLiteChunkStore:
-    """File-backed SQLite store for parsed RAG chunks and document fingerprints."""
+    """File-backed SQLite store for parsed RAG chunks, scoped by ``chat_id``."""
 
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)
@@ -37,38 +46,98 @@ class SQLiteChunkStore:
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
+            existing_table = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='rag_documents'"
+            ).fetchone()
+
+            if existing_table is None:
+                self._create_tables(conn)
+                return
+
+            columns = {
+                row[1]
+                for row in conn.execute("PRAGMA table_info(rag_documents)").fetchall()
+            }
+            if "chat_id" in columns and "is_archived" in columns:
+                return
+
+            # Migrate legacy single-chat schema cleanly without losing stored chunks
             conn.executescript(
                 """
-                CREATE TABLE IF NOT EXISTS rag_documents (
-                    fingerprint TEXT PRIMARY KEY,
-                    filename TEXT NOT NULL,
-                    chunk_count INTEGER NOT NULL,
-                    created_at TEXT NOT NULL
-                );
+                PRAGMA foreign_keys = OFF;
+                ALTER TABLE rag_documents RENAME TO rag_documents_legacy;
+                ALTER TABLE rag_chunks RENAME TO rag_chunks_legacy;
+                """
+            )
+            self._create_tables(conn)
+            conn.executescript(
+                """
+                INSERT INTO rag_documents (
+                    chat_id, fingerprint, filename, chunk_count, is_archived, created_at, archived_at
+                )
+                SELECT 'default', fingerprint, filename, chunk_count, 0, created_at, NULL
+                FROM rag_documents_legacy;
 
-                CREATE TABLE IF NOT EXISTS rag_chunks (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    doc_fingerprint TEXT NOT NULL,
-                    source TEXT NOT NULL,
-                    page INTEGER,
-                    chunk_index INTEGER NOT NULL,
-                    content TEXT NOT NULL,
-                    FOREIGN KEY (doc_fingerprint)
-                        REFERENCES rag_documents(fingerprint)
-                        ON DELETE CASCADE
-                );
+                INSERT INTO rag_chunks (
+                    doc_chat_id, doc_fingerprint, source, page, chunk_index, content
+                )
+                SELECT 'default', doc_fingerprint, source, page, chunk_index, content
+                FROM rag_chunks_legacy;
+
+                DROP TABLE rag_chunks_legacy;
+                DROP TABLE rag_documents_legacy;
+                PRAGMA foreign_keys = ON;
                 """
             )
 
-    def list_documents(self) -> list[StoredDocument]:
-        """Return all persisted documents in insertion order."""
+    @staticmethod
+    def _create_tables(conn: sqlite3.Connection) -> None:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS rag_documents (
+                chat_id TEXT NOT NULL DEFAULT 'default',
+                fingerprint TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                chunk_count INTEGER NOT NULL,
+                is_archived INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                archived_at TEXT,
+                PRIMARY KEY (chat_id, fingerprint)
+            );
+
+            CREATE TABLE IF NOT EXISTS rag_chunks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                doc_chat_id TEXT NOT NULL DEFAULT 'default',
+                doc_fingerprint TEXT NOT NULL,
+                source TEXT NOT NULL,
+                page INTEGER,
+                chunk_index INTEGER NOT NULL,
+                content TEXT NOT NULL,
+                FOREIGN KEY (doc_chat_id, doc_fingerprint)
+                    REFERENCES rag_documents(chat_id, fingerprint)
+                    ON DELETE CASCADE
+            );
+            """
+        )
+
+    def list_documents(
+        self,
+        chat_id: str = DEFAULT_CHAT_ID,
+        *,
+        include_archived: bool = False,
+    ) -> list[StoredDocument]:
+        """Return persisted documents for ``chat_id`` in insertion order."""
+        archive_clause = "" if include_archived else "AND is_archived = 0"
         with self._connect() as conn:
             rows = conn.execute(
-                """
-                SELECT fingerprint, filename, chunk_count, created_at
+                f"""
+                SELECT fingerprint, filename, chunk_count, created_at,
+                       chat_id, is_archived, archived_at
                 FROM rag_documents
+                WHERE chat_id = ? {archive_clause}
                 ORDER BY rowid ASC
-                """
+                """,
+                (chat_id,),
             ).fetchall()
         return [
             StoredDocument(
@@ -76,16 +145,27 @@ class SQLiteChunkStore:
                 filename=row[1],
                 chunk_count=int(row[2]),
                 created_at=row[3],
+                chat_id=row[4],
+                is_archived=bool(row[5]),
+                archived_at=row[6],
             )
             for row in rows
         ]
 
-    def has_fingerprint(self, fingerprint: str) -> bool:
-        """Return True if a document with ``fingerprint`` is already stored."""
+    def has_fingerprint(
+        self,
+        fingerprint: str,
+        chat_id: str = DEFAULT_CHAT_ID,
+    ) -> bool:
+        """Return True if ``fingerprint`` is already stored for ``chat_id``."""
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT 1 FROM rag_documents WHERE fingerprint = ? LIMIT 1",
-                (fingerprint,),
+                """
+                SELECT 1 FROM rag_documents
+                WHERE chat_id = ? AND fingerprint = ? AND is_archived = 0
+                LIMIT 1
+                """,
+                (chat_id, fingerprint),
             ).fetchone()
         return row is not None
 
@@ -94,29 +174,34 @@ class SQLiteChunkStore:
         fingerprint: str,
         filename: str,
         chunks: Sequence[Document],
+        *,
+        chat_id: str = DEFAULT_CHAT_ID,
     ) -> None:
-        """Persist a document and its chunks atomically (replaces matching fingerprint)."""
-        created_at = datetime.now(timezone.utc).isoformat()
+        """Persist a document and its chunks atomically for ``chat_id``."""
+        created_at = _utc_now()
         with self._connect() as conn:
             conn.execute(
-                "DELETE FROM rag_documents WHERE fingerprint = ?",
-                (fingerprint,),
+                "DELETE FROM rag_documents WHERE chat_id = ? AND fingerprint = ?",
+                (chat_id, fingerprint),
             )
             conn.execute(
                 """
-                INSERT INTO rag_documents (fingerprint, filename, chunk_count, created_at)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO rag_documents (
+                    chat_id, fingerprint, filename, chunk_count,
+                    is_archived, created_at, archived_at
+                ) VALUES (?, ?, ?, ?, 0, ?, NULL)
                 """,
-                (fingerprint, filename, len(chunks), created_at),
+                (chat_id, fingerprint, filename, len(chunks), created_at),
             )
             conn.executemany(
                 """
                 INSERT INTO rag_chunks (
-                    doc_fingerprint, source, page, chunk_index, content
-                ) VALUES (?, ?, ?, ?, ?)
+                    doc_chat_id, doc_fingerprint, source, page, chunk_index, content
+                ) VALUES (?, ?, ?, ?, ?, ?)
                 """,
                 [
                     (
+                        chat_id,
                         fingerprint,
                         str(chunk.metadata.get("source", filename)),
                         chunk.metadata.get("page"),
@@ -127,15 +212,26 @@ class SQLiteChunkStore:
                 ],
             )
 
-    def load_all_chunks(self) -> list[Document]:
-        """Load all persisted chunks as LangChain ``Document`` instances."""
+    def load_all_chunks(
+        self,
+        chat_id: str = DEFAULT_CHAT_ID,
+        *,
+        include_archived: bool = False,
+    ) -> list[Document]:
+        """Load persisted chunks for ``chat_id`` as LangChain ``Document`` instances."""
+        archive_clause = "" if include_archived else "AND d.is_archived = 0"
         with self._connect() as conn:
             rows = conn.execute(
-                """
-                SELECT source, page, chunk_index, content
-                FROM rag_chunks
-                ORDER BY id ASC
-                """
+                f"""
+                SELECT c.source, c.page, c.chunk_index, c.content
+                FROM rag_chunks c
+                INNER JOIN rag_documents d
+                    ON d.chat_id = c.doc_chat_id
+                    AND d.fingerprint = c.doc_fingerprint
+                WHERE c.doc_chat_id = ? {archive_clause}
+                ORDER BY c.id ASC
+                """,
+                (chat_id,),
             ).fetchall()
 
         documents: list[Document] = []
@@ -149,9 +245,14 @@ class SQLiteChunkStore:
             documents.append(Document(page_content=content, metadata=metadata))
         return documents
 
-    def corpus_fingerprint(self) -> str:
-        """Compute a combined SHA-256 fingerprint across all stored documents."""
-        docs = self.list_documents()
+    def corpus_fingerprint(
+        self,
+        chat_id: str = DEFAULT_CHAT_ID,
+        *,
+        include_archived: bool = False,
+    ) -> str:
+        """Compute a combined SHA-256 fingerprint across stored documents for ``chat_id``."""
+        docs = self.list_documents(chat_id=chat_id, include_archived=include_archived)
         if not docs:
             return ""
         hasher = hashlib.sha256()
@@ -159,11 +260,44 @@ class SQLiteChunkStore:
             hasher.update(doc.fingerprint.encode("utf-8"))
             hasher.update(b":")
             hasher.update(doc.filename.encode("utf-8"))
+            hasher.update(b":")
+            hasher.update(b"1" if doc.is_archived else b"0")
             hasher.update(b"\x00")
         return hasher.hexdigest()
 
-    def clear(self) -> None:
-        """Remove all persisted documents and chunks."""
+    def archive_documents(self, chat_id: str) -> int:
+        """Mark all RAG documents belonging to ``chat_id`` as archived."""
+        now = _utc_now()
         with self._connect() as conn:
-            conn.execute("DELETE FROM rag_chunks")
-            conn.execute("DELETE FROM rag_documents")
+            cursor = conn.execute(
+                """
+                UPDATE rag_documents
+                SET is_archived = 1, archived_at = ?
+                WHERE chat_id = ? AND is_archived = 0
+                """,
+                (now, chat_id),
+            )
+        return cursor.rowcount
+
+    def unarchive_documents(self, chat_id: str) -> int:
+        """Restore archived RAG documents belonging to ``chat_id`` back to active."""
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """
+                UPDATE rag_documents
+                SET is_archived = 0, archived_at = NULL
+                WHERE chat_id = ? AND is_archived = 1
+                """,
+                (chat_id,),
+            )
+        return cursor.rowcount
+
+    def clear(self, chat_id: str | None = None) -> None:
+        """Remove persisted documents and chunks for ``chat_id`` (or all if None)."""
+        with self._connect() as conn:
+            if chat_id is None:
+                conn.execute("DELETE FROM rag_chunks")
+                conn.execute("DELETE FROM rag_documents")
+            else:
+                conn.execute("DELETE FROM rag_chunks WHERE doc_chat_id = ?", (chat_id,))
+                conn.execute("DELETE FROM rag_documents WHERE chat_id = ?", (chat_id,))
