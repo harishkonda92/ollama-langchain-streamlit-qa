@@ -20,6 +20,7 @@ DEFAULT_RAG_CHUNK_OVERLAP = 120
 DEFAULT_RAG_TOP_K = 4
 DEFAULT_RAG_DB_PATH = "./rag_store.sqlite3"
 DEFAULT_RAG_CHROMA_DIR = "./chroma_db"
+DEFAULT_CHAT_DB_PATH = "./chat_store.sqlite3"
 
 
 def _parse_bool(raw: str | None, default: bool) -> bool:
@@ -98,6 +99,7 @@ class AppSettings:
     rag_top_k: int
     rag_db_path: str
     rag_chroma_dir: str
+    chat_db_path: str
     langsmith_tracing: bool
     langsmith_configured: bool
 
@@ -135,6 +137,7 @@ def load_settings(env_path: str | Path | None = None) -> AppSettings:
     )
     rag_db_path = (os.getenv("RAG_DB_PATH") or "").strip() or DEFAULT_RAG_DB_PATH
     rag_chroma_dir = (os.getenv("RAG_CHROMA_DIR") or "").strip() or DEFAULT_RAG_CHROMA_DIR
+    chat_db_path = (os.getenv("CHAT_DB_PATH") or "").strip() or DEFAULT_CHAT_DB_PATH
 
     return AppSettings(
         ollama_base_url=normalize_base_url(os.getenv("OLLAMA_BASE_URL")),
@@ -160,6 +163,7 @@ def load_settings(env_path: str | Path | None = None) -> AppSettings:
         rag_top_k=_parse_int(os.getenv("RAG_TOP_K"), DEFAULT_RAG_TOP_K, minimum=1, maximum=12),
         rag_db_path=rag_db_path,
         rag_chroma_dir=rag_chroma_dir,
+        chat_db_path=chat_db_path,
         langsmith_tracing=_parse_bool(os.getenv("LANGSMITH_TRACING"), False),
         langsmith_configured=bool(langsmith_key),
     )
