@@ -26,6 +26,7 @@ def test_load_settings_defaults_without_env_file(
         "RAG_TOP_K",
         "RAG_DB_PATH",
         "RAG_CHROMA_DIR",
+        "CHAT_DB_PATH",
         "LANGSMITH_TRACING",
         "LANGSMITH_API_KEY",
     ):
@@ -46,6 +47,7 @@ def test_load_settings_defaults_without_env_file(
     assert settings.rag_top_k == 4
     assert settings.rag_db_path == "./rag_store.sqlite3"
     assert settings.rag_chroma_dir == "./chroma_db"
+    assert settings.chat_db_path == "./chat_store.sqlite3"
     assert settings.langsmith_configured is False
 
 
