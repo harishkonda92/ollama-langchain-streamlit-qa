@@ -38,6 +38,7 @@ class ChatSession:
     updated_at: str
     archived_at: str | None
     message_count: int = 0
+    is_auto_named: bool = False
 
 
 class SQLiteChatStore:
@@ -61,6 +62,7 @@ class SQLiteChatStore:
                     id TEXT PRIMARY KEY,
                     title TEXT NOT NULL,
                     is_archived INTEGER NOT NULL DEFAULT 0,
+                    is_auto_named INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     archived_at TEXT
@@ -80,6 +82,13 @@ class SQLiteChatStore:
                 );
                 """
             )
+            columns = {
+                row[1] for row in conn.execute("PRAGMA table_info(chats)").fetchall()
+            }
+            if "is_auto_named" not in columns:
+                conn.execute(
+                    "ALTER TABLE chats ADD COLUMN is_auto_named INTEGER NOT NULL DEFAULT 0"
+                )
 
     def create_chat(
         self,
@@ -94,8 +103,10 @@ class SQLiteChatStore:
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO chats (id, title, is_archived, created_at, updated_at, archived_at)
-                VALUES (?, ?, 0, ?, ?, NULL)
+                INSERT INTO chats (
+                    id, title, is_archived, is_auto_named, created_at, updated_at, archived_at
+                )
+                VALUES (?, ?, 0, 0, ?, ?, NULL)
                 """,
                 (session_id, clean_title, now, now),
             )
@@ -107,6 +118,7 @@ class SQLiteChatStore:
             updated_at=now,
             archived_at=None,
             message_count=0,
+            is_auto_named=False,
         )
 
     def get_chat(self, chat_id: str) -> ChatSession | None:
@@ -121,7 +133,8 @@ class SQLiteChatStore:
                     c.created_at,
                     c.updated_at,
                     c.archived_at,
-                    COUNT(m.id) AS message_count
+                    COUNT(m.id) AS message_count,
+                    c.is_auto_named
                 FROM chats c
                 LEFT JOIN chat_messages m ON m.chat_id = c.id
                 WHERE c.id = ?
@@ -139,6 +152,7 @@ class SQLiteChatStore:
             updated_at=row[4],
             archived_at=row[5],
             message_count=int(row[6]),
+            is_auto_named=bool(row[7]),
         )
 
     def list_chats(self, *, archived: bool = False) -> list[ChatSession]:
@@ -154,7 +168,8 @@ class SQLiteChatStore:
                     c.created_at,
                     c.updated_at,
                     c.archived_at,
-                    COUNT(m.id) AS message_count
+                    COUNT(m.id) AS message_count,
+                    c.is_auto_named
                 FROM chats c
                 LEFT JOIN chat_messages m ON m.chat_id = c.id
                 WHERE c.is_archived = ?
@@ -172,6 +187,7 @@ class SQLiteChatStore:
                 updated_at=row[4],
                 archived_at=row[5],
                 message_count=int(row[6]),
+                is_auto_named=bool(row[7]),
             )
             for row in rows
         ]
@@ -214,7 +230,7 @@ class SQLiteChatStore:
                 else current_title
             )
             conn.execute(
-                "UPDATE chats SET title = ?, updated_at = ? WHERE id = ?",
+                "UPDATE chats SET title = ?, is_auto_named = 0, updated_at = ? WHERE id = ?",
                 (new_title, now, chat_id),
             )
 
@@ -241,14 +257,28 @@ class SQLiteChatStore:
             messages.append(entry)
         return messages
 
-    def rename_chat(self, chat_id: str, title: str) -> None:
+    def rename_chat(
+        self,
+        chat_id: str,
+        title: str,
+        *,
+        mark_auto_named: bool = False,
+        preserve_updated_at: bool = False,
+    ) -> None:
         """Update a chat session's title."""
         clean_title = title.strip() or DEFAULT_CHAT_TITLE
+        auto_flag = 1 if mark_auto_named else 0
         with self._connect() as conn:
-            conn.execute(
-                "UPDATE chats SET title = ?, updated_at = ? WHERE id = ?",
-                (clean_title, _utc_now(), chat_id),
-            )
+            if preserve_updated_at:
+                conn.execute(
+                    "UPDATE chats SET title = ?, is_auto_named = ? WHERE id = ?",
+                    (clean_title, auto_flag, chat_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE chats SET title = ?, is_auto_named = ?, updated_at = ? WHERE id = ?",
+                    (clean_title, auto_flag, _utc_now(), chat_id),
+                )
 
     def archive_chat(self, chat_id: str) -> None:
         """Mark a chat session as archived."""
