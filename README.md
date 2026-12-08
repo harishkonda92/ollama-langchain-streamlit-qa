@@ -22,7 +22,8 @@ StreamLitLLm/
 │       ├── services/
 │       │   ├── __init__.py
 │       │   ├── ollama_service.py # LangChain + Ollama LCEL chain, streaming & invoke
-│       │   └── rag_service.py    # Document loaders, chunking, BM25 & embedding retrievers
+│       │   ├── rag_service.py    # Document loaders, chunking, BM25 & Chroma retrievers
+│       │   └── rag_store.py      # SQLite persistence for uploaded docs and chunks
 │       └── ui/
 │           ├── __init__.py
 │           ├── state.py          # Session state initialization & @st.cache_resource
@@ -32,7 +33,8 @@ StreamLitLLm/
     ├── unit/
     │   ├── test_config.py
     │   ├── test_ollama_service.py
-    │   └── test_rag_service.py
+    │   ├── test_rag_service.py
+    │   └── test_rag_store.py
     └── integration/
         └── test_app.py
 ```
