@@ -418,6 +418,17 @@ def list_chat_documents(
     )
 
 
+def count_documents_by_chat(
+    *,
+    db_path: str | Path,
+    include_archived: bool = False,
+) -> dict[str, int]:
+    """Return persisted document counts keyed by ``chat_id``."""
+    return SQLiteChunkStore(db_path).count_documents_by_chat(
+        include_archived=include_archived
+    )
+
+
 def archive_chat_corpus(*, db_path: str | Path, chat_id: str) -> int:
     """Archive all RAG documents attached to ``chat_id``."""
     return SQLiteChunkStore(db_path).archive_documents(chat_id)
