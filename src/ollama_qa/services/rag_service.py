@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import chromadb
 from langchain_chroma import Chroma
 from langchain_core.callbacks import CallbackManagerForRetrieverRun
 from langchain_core.documents import Document
@@ -23,15 +24,22 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 from pydantic import Field
 from pypdf import PdfReader
 
-from ollama_qa.services.rag_store import SQLiteChunkStore
+from ollama_qa.services.rag_store import DEFAULT_CHAT_ID, SQLiteChunkStore, StoredDocument
 
 SUPPORTED_EXTENSIONS = {".txt", ".md", ".csv", ".json", ".pdf"}
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
-_CHROMA_COLLECTION_NAME = "ollama_qa_docs"
+_CHROMA_COLLECTION_PREFIX = "ollama_qa_docs"
 
 
 def _tokenize(text: str) -> list[str]:
     return _TOKEN_RE.findall(text.lower())
+
+
+def collection_name_for_chat(chat_id: str = DEFAULT_CHAT_ID) -> str:
+    """Build a valid Chroma collection name scoped to ``chat_id``."""
+    sanitized = re.sub(r"[^a-zA-Z0-9_-]", "_", chat_id.strip()) or DEFAULT_CHAT_ID
+    name = f"{_CHROMA_COLLECTION_PREFIX}_{sanitized}"
+    return name[:63]
 
 
 class LocalBM25Retriever(BaseRetriever):
@@ -116,6 +124,7 @@ class IndexedCorpus:
     chunk_count: int
     backend_label: str
     retriever: BaseRetriever
+    chat_id: str = DEFAULT_CHAT_ID
 
 
 def compute_file_fingerprint(filename: str, raw_bytes: bytes) -> str:
@@ -195,6 +204,7 @@ def build_retriever(
     auth_headers: Mapping[str, str] | None = None,
     k: int = 4,
     persist_directory: str | Path | None = None,
+    collection_name: str | None = None,
     new_chunks: Sequence[Document] | None = None,
     new_chunk_ids: Sequence[str] | None = None,
 ) -> tuple[BaseRetriever, str]:
@@ -202,6 +212,7 @@ def build_retriever(
     cleaned_embed_model = embedding_model.strip()
     is_persistent = persist_directory is not None
     bm25_base_label = "Local BM25 (SQLite persisted)" if is_persistent else "Local BM25"
+    target_collection = collection_name or collection_name_for_chat(DEFAULT_CHAT_ID)
 
     if cleaned_embed_model:
         client_kwargs = {"headers": dict(auth_headers)} if auth_headers else {}
@@ -216,7 +227,7 @@ def build_retriever(
                 persist_path = Path(persist_directory)
                 persist_path.mkdir(parents=True, exist_ok=True)
                 vector_store = Chroma(
-                    collection_name=_CHROMA_COLLECTION_NAME,
+                    collection_name=target_collection,
                     embedding_function=embeddings,
                     persist_directory=str(persist_path),
                 )
@@ -292,13 +303,14 @@ def ingest_and_persist_files(
     db_path: str | Path,
     persist_directory: str | Path,
     base_url: str,
+    chat_id: str = DEFAULT_CHAT_ID,
     embedding_model: str = "",
     auth_headers: Mapping[str, str] | None = None,
     chunk_size: int = 800,
     chunk_overlap: int = 120,
     top_k: int = 4,
 ) -> tuple[IndexedCorpus | None, int]:
-    """Persist new uploads to SQLite (and Chroma when enabled) and return the corpus."""
+    """Persist new uploads for ``chat_id`` to SQLite (and Chroma) and return the corpus."""
     store = SQLiteChunkStore(db_path)
     newly_added_count = 0
     new_chunks_for_chroma: list[Document] = []
@@ -306,7 +318,7 @@ def ingest_and_persist_files(
 
     for filename, raw_bytes in files:
         file_fp = compute_file_fingerprint(filename, raw_bytes)
-        if store.has_fingerprint(file_fp):
+        if store.has_fingerprint(file_fp, chat_id=chat_id):
             continue
 
         extracted_docs = extract_documents_from_bytes(filename, raw_bytes)
@@ -315,17 +327,17 @@ def ingest_and_persist_files(
             chunk_size=chunk_size,
             chunk_overlap=chunk_overlap,
         )
-        store.save_document(file_fp, filename, doc_chunks)
+        store.save_document(file_fp, filename, doc_chunks, chat_id=chat_id)
         newly_added_count += 1
         for idx, chunk in enumerate(doc_chunks, start=1):
             new_chunks_for_chroma.append(chunk)
-            new_ids_for_chroma.append(f"{file_fp}:{idx}")
+            new_ids_for_chroma.append(f"{chat_id}:{file_fp}:{idx}")
 
-    stored_docs = store.list_documents()
+    stored_docs = store.list_documents(chat_id=chat_id)
     if not stored_docs:
         return None, 0
 
-    all_chunks = store.load_all_chunks()
+    all_chunks = store.load_all_chunks(chat_id=chat_id)
     retriever, backend_label = build_retriever(
         all_chunks,
         base_url=base_url,
@@ -333,15 +345,17 @@ def ingest_and_persist_files(
         auth_headers=auth_headers,
         k=top_k,
         persist_directory=persist_directory,
+        collection_name=collection_name_for_chat(chat_id),
         new_chunks=new_chunks_for_chroma,
         new_chunk_ids=new_ids_for_chroma,
     )
     corpus = IndexedCorpus(
-        fingerprint=store.corpus_fingerprint(),
+        fingerprint=store.corpus_fingerprint(chat_id=chat_id),
         file_names=tuple(doc.filename for doc in stored_docs),
         chunk_count=len(all_chunks),
         backend_label=backend_label,
         retriever=retriever,
+        chat_id=chat_id,
     )
     return corpus, newly_added_count
 
@@ -351,17 +365,23 @@ def load_persisted_corpus(
     db_path: str | Path,
     persist_directory: str | Path,
     base_url: str,
+    chat_id: str = DEFAULT_CHAT_ID,
+    include_archived: bool = False,
     embedding_model: str = "",
     auth_headers: Mapping[str, str] | None = None,
     top_k: int = 4,
 ) -> IndexedCorpus | None:
-    """Reload a previously persisted RAG corpus from SQLite/Chroma on disk."""
+    """Reload a previously persisted RAG corpus for ``chat_id`` from disk."""
     store = SQLiteChunkStore(db_path)
-    stored_docs = store.list_documents()
+    stored_docs = store.list_documents(
+        chat_id=chat_id, include_archived=include_archived
+    )
     if not stored_docs:
         return None
 
-    all_chunks = store.load_all_chunks()
+    all_chunks = store.load_all_chunks(
+        chat_id=chat_id, include_archived=include_archived
+    )
     if not all_chunks:
         return None
 
@@ -372,26 +392,66 @@ def load_persisted_corpus(
         auth_headers=auth_headers,
         k=top_k,
         persist_directory=persist_directory,
+        collection_name=collection_name_for_chat(chat_id),
     )
     return IndexedCorpus(
-        fingerprint=store.corpus_fingerprint(),
+        fingerprint=store.corpus_fingerprint(
+            chat_id=chat_id, include_archived=include_archived
+        ),
         file_names=tuple(doc.filename for doc in stored_docs),
         chunk_count=len(all_chunks),
         backend_label=backend_label,
         retriever=retriever,
+        chat_id=chat_id,
     )
+
+
+def list_chat_documents(
+    *,
+    db_path: str | Path,
+    chat_id: str,
+    include_archived: bool = False,
+) -> list[StoredDocument]:
+    """List persisted RAG document metadata for ``chat_id``."""
+    return SQLiteChunkStore(db_path).list_documents(
+        chat_id=chat_id, include_archived=include_archived
+    )
+
+
+def archive_chat_corpus(*, db_path: str | Path, chat_id: str) -> int:
+    """Archive all RAG documents attached to ``chat_id``."""
+    return SQLiteChunkStore(db_path).archive_documents(chat_id)
+
+
+def unarchive_chat_corpus(*, db_path: str | Path, chat_id: str) -> int:
+    """Restore archived RAG documents attached to ``chat_id``."""
+    return SQLiteChunkStore(db_path).unarchive_documents(chat_id)
 
 
 def clear_persisted_corpus(
     *,
     db_path: str | Path,
     persist_directory: str | Path,
+    chat_id: str | None = None,
 ) -> None:
-    """Clear all persisted RAG documents from SQLite and Chroma storage."""
-    SQLiteChunkStore(db_path).clear()
+    """Clear persisted RAG documents from SQLite and Chroma storage."""
+    SQLiteChunkStore(db_path).clear(chat_id=chat_id)
     persist_path = Path(persist_directory)
-    if persist_path.exists():
+    if not persist_path.exists():
+        return
+
+    if chat_id is None:
         shutil.rmtree(persist_path, ignore_errors=True)
+        return
+
+    try:
+        client = chromadb.PersistentClient(path=str(persist_path))
+        target = collection_name_for_chat(chat_id)
+        existing_names = {col.name for col in client.list_collections()}
+        if target in existing_names:
+            client.delete_collection(name=target)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def format_context(documents: Sequence[Document]) -> str:
