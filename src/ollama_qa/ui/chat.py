@@ -209,6 +209,22 @@ def run_app() -> None:
         f"Temperature: `{selection.temperature:.2f}` • {mode_label}{rag_label}"
     )
 
+    active_corpus = st.session_state.get("rag_corpus")
+    if active_corpus is not None:
+        chat_docs = rag_service.list_chat_documents(
+            db_path=settings.rag_db_path,
+            chat_id=selection.chat_id,
+            include_archived=False,
+        )
+        with st.expander(
+            f"Knowledge Base for this chat ({len(active_corpus.file_names)} file(s), "
+            f"{active_corpus.chunk_count} chunks)",
+            expanded=False,
+        ):
+            st.caption(f"Retriever: {active_corpus.backend_label}")
+            for doc in chat_docs:
+                st.markdown(f"- `{doc.filename}` ({doc.chunk_count} chunks)")
+
     for message in st.session_state.messages:
         with st.chat_message(message["role"]):
             st.markdown(message["content"])
