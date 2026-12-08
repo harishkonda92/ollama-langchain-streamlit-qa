@@ -24,6 +24,8 @@ def test_load_settings_defaults_without_env_file(
         "RAG_CHUNK_SIZE",
         "RAG_CHUNK_OVERLAP",
         "RAG_TOP_K",
+        "RAG_DB_PATH",
+        "RAG_CHROMA_DIR",
         "LANGSMITH_TRACING",
         "LANGSMITH_API_KEY",
     ):
@@ -42,6 +44,8 @@ def test_load_settings_defaults_without_env_file(
     assert settings.rag_chunk_size == 800
     assert settings.rag_chunk_overlap == 120
     assert settings.rag_top_k == 4
+    assert settings.rag_db_path == "./rag_store.sqlite3"
+    assert settings.rag_chroma_dir == "./chroma_db"
     assert settings.langsmith_configured is False
 
 
