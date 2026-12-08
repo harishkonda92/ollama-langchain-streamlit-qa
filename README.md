@@ -21,9 +21,10 @@ StreamLitLLm/
 │       ├── config.py             # `.env` loader and validated AppSettings
 │       ├── services/
 │       │   ├── __init__.py
+│       │   ├── chat_store.py     # SQLite persistence for active and archived chats
 │       │   ├── ollama_service.py # LangChain + Ollama LCEL chain, streaming & invoke
 │       │   ├── rag_service.py    # Document loaders, chunking, BM25 & Chroma retrievers
-│       │   └── rag_store.py      # SQLite persistence for uploaded docs and chunks
+│       │   └── rag_store.py      # SQLite persistence for chat-scoped RAG docs & chunks
 │       └── ui/
 │           ├── __init__.py
 │           ├── state.py          # Session state initialization & @st.cache_resource
@@ -31,6 +32,7 @@ StreamLitLLm/
 │           └── chat.py           # Main chat loop, live streaming, stats & citations
 └── tests/
     ├── unit/
+    │   ├── test_chat_store.py
     │   ├── test_config.py
     │   ├── test_ollama_service.py
     │   ├── test_rag_service.py
