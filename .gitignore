@@ -1,0 +1,57 @@
+# --- Secrets & Environment Configuration ---
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+*.pem
+*.key
+*.crt
+*.p12
+
+# --- Python Environments ---
+.venv/
+venv/
+env/
+ENV/
+.python-version
+
+# --- Bytecode & Packaging ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+.eggs/
+build/
+dist/
+wheels/
+
+# --- Testing, Coverage & Type Checking ---
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+.mypy_cache/
+.ruff_cache/
+.tox/
+.nox/
+
+# --- Local Data, Logs & Vector Stores ---
+*.log
+logs/
+*.db
+*.sqlite
+*.sqlite3
+chroma_db/
+faiss_index/
+uploads/
+
+# --- Editors & OS Artifacts ---
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
