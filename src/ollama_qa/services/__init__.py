@@ -1,5 +1,6 @@
-"""Backend service modules for Ollama LLM orchestration and RAG."""
+"""Backend service modules for Ollama LLM orchestration, chat persistence, and RAG."""
 
+from ollama_qa.services.chat_store import ChatSession, SQLiteChatStore
 from ollama_qa.services.ollama_service import (
     build_chat_model,
     build_qa_chain,
@@ -11,28 +12,37 @@ from ollama_qa.services.ollama_service import (
 from ollama_qa.services.rag_service import (
     IndexedCorpus,
     LocalBM25Retriever,
+    archive_chat_corpus,
     build_retriever,
     clear_persisted_corpus,
+    collection_name_for_chat,
     compute_file_fingerprint,
     compute_uploads_fingerprint,
     extract_documents_from_bytes,
     format_context,
     index_uploaded_files,
     ingest_and_persist_files,
+    list_chat_documents,
     load_persisted_corpus,
     split_documents,
+    unarchive_chat_corpus,
 )
-from ollama_qa.services.rag_store import SQLiteChunkStore, StoredDocument
+from ollama_qa.services.rag_store import DEFAULT_CHAT_ID, SQLiteChunkStore, StoredDocument
 
 __all__ = [
+    "DEFAULT_CHAT_ID",
+    "ChatSession",
     "IndexedCorpus",
     "LocalBM25Retriever",
+    "SQLiteChatStore",
     "SQLiteChunkStore",
     "StoredDocument",
+    "archive_chat_corpus",
     "build_chat_model",
     "build_qa_chain",
     "build_retriever",
     "clear_persisted_corpus",
+    "collection_name_for_chat",
     "compute_file_fingerprint",
     "compute_uploads_fingerprint",
     "convert_chat_history",
@@ -42,7 +52,9 @@ __all__ = [
     "index_uploaded_files",
     "ingest_and_persist_files",
     "invoke_answer",
+    "list_chat_documents",
     "load_persisted_corpus",
     "split_documents",
     "stream_answer",
+    "unarchive_chat_corpus",
 ]
