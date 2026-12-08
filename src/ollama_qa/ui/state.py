@@ -39,7 +39,9 @@ def init_session_state(settings: AppSettings) -> None:
         "rag_enabled": True,
         "rag_corpus": None,
         "rag_error": None,
-        "rag_managed_by_uploader": False,
+        "rag_disk_checked": False,
+        "rag_last_upload_batch": "",
+        "rag_uploader_version": 0,
         "models_cache": None,
         "models_error": None,
         "models_loaded_for_url": None,
@@ -81,26 +83,39 @@ def sync_rag_uploads(
     base_url: str,
     settings: AppSettings,
 ) -> None:
-    """Index newly uploaded files into ``st.session_state.rag_corpus``."""
+    """Load persisted RAG docs on fresh sessions and ingest newly uploaded files."""
+    if st.session_state.rag_corpus is None and not st.session_state.rag_disk_checked:
+        st.session_state.rag_disk_checked = True
+        try:
+            persisted = rag_service.load_persisted_corpus(
+                db_path=settings.rag_db_path,
+                persist_directory=settings.rag_chroma_dir,
+                base_url=base_url,
+                embedding_model=settings.embedding_model,
+                auth_headers=settings.auth_headers(),
+                top_k=settings.rag_top_k,
+            )
+            if persisted is not None:
+                st.session_state.rag_corpus = persisted
+                st.session_state.rag_error = None
+        except Exception as exc:  # noqa: BLE001
+            st.session_state.rag_error = str(exc)
+
     if not uploaded_files:
-        if st.session_state.get("rag_managed_by_uploader"):
-            st.session_state.rag_corpus = None
-            st.session_state.rag_error = None
-            st.session_state.rag_managed_by_uploader = False
+        st.session_state.rag_last_upload_batch = ""
         return
 
-    st.session_state.rag_managed_by_uploader = True
-
     payloads = [(f.name, f.getvalue()) for f in uploaded_files]
-    fingerprint = rag_service.compute_uploads_fingerprint(payloads)
-    existing: IndexedCorpus | None = st.session_state.rag_corpus
-    if existing is not None and existing.fingerprint == fingerprint:
+    batch_fingerprint = rag_service.compute_uploads_fingerprint(payloads)
+    if batch_fingerprint == st.session_state.rag_last_upload_batch:
         return
 
     try:
-        with st.spinner("Indexing uploaded documents..."):
-            corpus = rag_service.index_uploaded_files(
+        with st.spinner("Indexing & saving uploaded documents..."):
+            corpus, _ = rag_service.ingest_and_persist_files(
                 payloads,
+                db_path=settings.rag_db_path,
+                persist_directory=settings.rag_chroma_dir,
                 base_url=base_url,
                 embedding_model=settings.embedding_model,
                 auth_headers=settings.auth_headers(),
@@ -109,7 +124,22 @@ def sync_rag_uploads(
                 top_k=settings.rag_top_k,
             )
         st.session_state.rag_corpus = corpus
+        st.session_state.rag_last_upload_batch = batch_fingerprint
         st.session_state.rag_error = None
     except Exception as exc:  # noqa: BLE001
-        st.session_state.rag_corpus = None
         st.session_state.rag_error = str(exc)
+
+
+def clear_rag_knowledge_base(settings: AppSettings) -> None:
+    """Delete persisted RAG documents from disk and reset session state."""
+    rag_service.clear_persisted_corpus(
+        db_path=settings.rag_db_path,
+        persist_directory=settings.rag_chroma_dir,
+    )
+    st.session_state.rag_corpus = None
+    st.session_state.rag_error = None
+    st.session_state.rag_last_upload_batch = ""
+    st.session_state.rag_disk_checked = True
+    st.session_state.rag_uploader_version = int(
+        st.session_state.get("rag_uploader_version", 0)
+    ) + 1
