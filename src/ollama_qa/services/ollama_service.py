@@ -210,3 +210,114 @@ def invoke_answer(
         auth_headers=auth_headers,
     )
     return chain.invoke(inputs)
+
+
+def _heuristic_chat_title(
+    messages: Sequence[Mapping[str, Any]],
+    doc_names: Sequence[str] = (),
+    max_length: int = 55,
+) -> str | None:
+    """Derive a clean fallback title from conversation messages or RAG filenames."""
+    user_texts = [
+        str(msg.get("content", "")).strip()
+        for msg in messages
+        if msg.get("role") == "user" and str(msg.get("content", "")).strip()
+    ]
+    if user_texts:
+        raw = " ".join(user_texts[0].split())
+        lower = raw.lower()
+        for prefix in (
+            "can you please ",
+            "could you please ",
+            "please ",
+            "can you ",
+            "could you ",
+            "tell me about ",
+            "explain ",
+            "what is ",
+            "what are ",
+            "how do i ",
+            "how to ",
+        ):
+            if lower.startswith(prefix) and len(raw) > len(prefix) + 3:
+                raw = raw[len(prefix) :].strip()
+                break
+        cleaned = raw.rstrip("?.! ")
+        if cleaned:
+            titled = cleaned[0].upper() + cleaned[1:]
+            if len(titled) <= max_length:
+                return titled
+            return f"{titled[: max_length - 3].rstrip()}..."
+
+    if doc_names:
+        joined = ", ".join(doc_names[:2])
+        suffix = f" +{len(doc_names) - 2}" if len(doc_names) > 2 else ""
+        candidate = f"Docs: {joined}{suffix}"
+        return candidate[:max_length]
+
+    return None
+
+
+def generate_chat_title(
+    messages: Sequence[Mapping[str, Any]],
+    *,
+    doc_names: Sequence[str] = (),
+    model: str = "",
+    base_url: str = DEFAULT_OLLAMA_BASE_URL,
+    auth_headers: Mapping[str, str] | None = None,
+    llm: BaseChatModel | None = None,
+    max_length: int = 55,
+) -> str | None:
+    """Generate a concise, meaningful 3-6 word title for a conversation."""
+    if not messages and not doc_names:
+        return None
+
+    excerpt_lines: list[str] = []
+    for msg in messages[:6]:
+        role = "User" if msg.get("role") == "user" else "Assistant"
+        content = " ".join(str(msg.get("content", "")).split())
+        if content:
+            excerpt_lines.append(f"{role}: {content[:240]}")
+
+    if doc_names:
+        excerpt_lines.append(f"Uploaded documents: {', '.join(doc_names[:5])}")
+
+    if not excerpt_lines:
+        return None
+
+    if llm is not None or model.strip():
+        try:
+            chat_model = llm or ChatOllama(
+                model=model.strip(),
+                temperature=0.2,
+                num_predict=24,
+                base_url=normalize_base_url(base_url),
+                client_kwargs={"headers": dict(auth_headers)} if auth_headers else {},
+            )
+            prompt = ChatPromptTemplate.from_messages(
+                [
+                    (
+                        "system",
+                        "Create a concise, meaningful 3 to 6 word title for the "
+                        "conversation below. Reply with ONLY the title text—no "
+                        "quotes, no bullet points, and no trailing punctuation.",
+                    ),
+                    ("human", "{excerpt}"),
+                ]
+            )
+            raw_title = (prompt | chat_model | StrOutputParser()).invoke(
+                {"excerpt": "\n".join(excerpt_lines)}
+            )
+            first_line = next(
+                (line.strip() for line in raw_title.splitlines() if line.strip()),
+                "",
+            )
+            cleaned = first_line.strip(" \"'`#*:-").rstrip(".!?")
+            if cleaned:
+                if len(cleaned) > max_length:
+                    return f"{cleaned[: max_length - 3].rstrip()}..."
+                return cleaned
+        except Exception:  # noqa: BLE001
+            pass
+
+    return _heuristic_chat_title(messages, doc_names=doc_names, max_length=max_length)
