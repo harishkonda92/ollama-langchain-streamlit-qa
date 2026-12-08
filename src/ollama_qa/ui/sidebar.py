@@ -8,7 +8,7 @@ import streamlit as st
 
 from ollama_qa.config import AppSettings, normalize_base_url
 from ollama_qa.services.rag_service import IndexedCorpus
-from ollama_qa.ui.state import load_models, sync_rag_uploads
+from ollama_qa.ui.state import clear_rag_knowledge_base, load_models, sync_rag_uploads
 
 
 @dataclass(frozen=True)
@@ -102,12 +102,13 @@ def render_sidebar(settings: AppSettings) -> SidebarSelection:
 
         st.divider()
         st.subheader("Knowledge Base (RAG)")
+        uploader_key = f"rag_uploader_{st.session_state.rag_uploader_version}"
         uploaded_files = st.file_uploader(
             "Upload documents",
             type=["pdf", "txt", "md", "csv", "json"],
             accept_multiple_files=True,
-            key="rag_uploader",
-            help="Ask questions grounded in your uploaded PDFs or text files.",
+            key=uploader_key,
+            help="Uploaded files are persisted locally across browser refreshes.",
         )
         normalized_url = normalize_base_url(base_url)
         sync_rag_uploads(uploaded_files, base_url=normalized_url, settings=settings)
@@ -121,6 +122,7 @@ def render_sidebar(settings: AppSettings) -> SidebarSelection:
                 f"Indexed {len(rag_corpus.file_names)} file(s) • "
                 f"{rag_corpus.chunk_count} chunks"
             )
+            st.caption("Files: " + ", ".join(f"`{name}`" for name in rag_corpus.file_names))
             st.caption(f"Retriever: {rag_corpus.backend_label}")
 
         rag_enabled = st.toggle(
@@ -128,6 +130,11 @@ def render_sidebar(settings: AppSettings) -> SidebarSelection:
             key="rag_enabled",
             disabled=rag_corpus is None,
         )
+
+        if rag_corpus is not None:
+            if st.button("Clear Knowledge Base", use_container_width=True):
+                clear_rag_knowledge_base(settings)
+                st.rerun()
 
         st.divider()
         if st.button("Clear conversation", use_container_width=True):
