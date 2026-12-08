@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from langchain_core.documents import Document
+from langchain_core.embeddings import DeterministicFakeEmbedding
 
 from ollama_qa.services import rag_service
 
@@ -88,3 +91,94 @@ def test_build_retriever_falls_back_when_ollama_embeddings_fail(
     assert isinstance(retriever, rag_service.LocalBM25Retriever)
     assert "Local BM25" in label
     assert "unavailable" in label
+
+
+def test_ingest_reload_and_clear_sqlite_persistence(tmp_path: Path) -> None:
+    db_path = tmp_path / "rag_store.sqlite3"
+    chroma_dir = tmp_path / "chroma_db"
+
+    corpus1, added1 = rag_service.ingest_and_persist_files(
+        [("doc1.md", b"Chroma persists vectors locally on disk.")],
+        db_path=db_path,
+        persist_directory=chroma_dir,
+        base_url="http://localhost:11434",
+    )
+    assert corpus1 is not None
+    assert added1 == 1
+    assert corpus1.file_names == ("doc1.md",)
+    assert "SQLite persisted" in corpus1.backend_label
+
+    # Re-ingesting same file + adding a second file only adds the new one
+    corpus2, added2 = rag_service.ingest_and_persist_files(
+        [
+            ("doc1.md", b"Chroma persists vectors locally on disk."),
+            ("doc2.txt", b"SQLite stores document chunks across browser refreshes."),
+        ],
+        db_path=db_path,
+        persist_directory=chroma_dir,
+        base_url="http://localhost:11434",
+    )
+    assert corpus2 is not None
+    assert added2 == 1
+    assert corpus2.file_names == ("doc1.md", "doc2.txt")
+
+    # Simulating a browser refresh via load_persisted_corpus
+    reloaded = rag_service.load_persisted_corpus(
+        db_path=db_path,
+        persist_directory=chroma_dir,
+        base_url="http://localhost:11434",
+    )
+    assert reloaded is not None
+    assert reloaded.file_names == ("doc1.md", "doc2.txt")
+    hits = reloaded.retriever.invoke("What stores chunks across refreshes?")
+    assert any("SQLite" in doc.page_content for doc in hits)
+
+    rag_service.clear_persisted_corpus(db_path=db_path, persist_directory=chroma_dir)
+    assert (
+        rag_service.load_persisted_corpus(
+            db_path=db_path,
+            persist_directory=chroma_dir,
+            base_url="http://localhost:11434",
+        )
+        is None
+    )
+
+
+def test_chroma_persistence_with_embeddings(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    db_path = tmp_path / "rag_store.sqlite3"
+    chroma_dir = tmp_path / "chroma_db"
+
+    monkeypatch.setattr(
+        rag_service,
+        "OllamaEmbeddings",
+        lambda **kwargs: DeterministicFakeEmbedding(size=32),
+    )
+
+    corpus, added = rag_service.ingest_and_persist_files(
+        [("vector_doc.txt", b"ChromaDB runs embedded like SQLite for vectors.")],
+        db_path=db_path,
+        persist_directory=chroma_dir,
+        base_url="http://localhost:11434",
+        embedding_model="nomic-embed-text",
+    )
+    assert corpus is not None
+    assert added == 1
+    assert corpus.backend_label == "Chroma (nomic-embed-text)"
+    assert chroma_dir.exists()
+
+    reloaded = rag_service.load_persisted_corpus(
+        db_path=db_path,
+        persist_directory=chroma_dir,
+        base_url="http://localhost:11434",
+        embedding_model="nomic-embed-text",
+    )
+    assert reloaded is not None
+    assert reloaded.backend_label == "Chroma (nomic-embed-text)"
+    hits = reloaded.retriever.invoke("What runs embedded like SQLite?")
+    assert len(hits) == 1
+    assert "ChromaDB" in hits[0].page_content
+
+    rag_service.clear_persisted_corpus(db_path=db_path, persist_directory=chroma_dir)
+    assert not chroma_dir.exists()
