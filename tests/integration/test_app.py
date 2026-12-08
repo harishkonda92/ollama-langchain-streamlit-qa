@@ -15,32 +15,32 @@ from ollama_qa.services import ollama_service, rag_service
 APP_PATH = str(Path(__file__).resolve().parents[2] / "app.py")
 
 
-def _default_settings(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        config,
-        "load_settings",
-        lambda env_path=None: config.AppSettings(
-            ollama_base_url="http://localhost:11434",
-            ollama_api_key=None,
-            request_timeout=3.0,
-            default_model="qwen2.5:7b",
-            embedding_model="",
-            temperature=0.7,
-            stream_enabled=True,
-            system_prompt=config.DEFAULT_SYSTEM_PROMPT,
-            rag_chunk_size=800,
-            rag_chunk_overlap=120,
-            rag_top_k=4,
-            langsmith_tracing=False,
-            langsmith_configured=False,
-        ),
+def _default_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> config.AppSettings:
+    settings = config.AppSettings(
+        ollama_base_url="http://localhost:11434",
+        ollama_api_key=None,
+        request_timeout=3.0,
+        default_model="qwen2.5:7b",
+        embedding_model="",
+        temperature=0.7,
+        stream_enabled=True,
+        system_prompt=config.DEFAULT_SYSTEM_PROMPT,
+        rag_chunk_size=800,
+        rag_chunk_overlap=120,
+        rag_top_k=4,
+        rag_db_path=str(tmp_path / "rag_store.sqlite3"),
+        rag_chroma_dir=str(tmp_path / "chroma_db"),
+        langsmith_tracing=False,
+        langsmith_configured=False,
     )
+    monkeypatch.setattr(config, "load_settings", lambda env_path=None: settings)
+    return settings
 
 
 def test_app_renders_models_streams_qa_and_toggles_non_streaming(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    _default_settings(monkeypatch)
+    _default_settings(monkeypatch, tmp_path)
     stream_calls: list[dict[str, Any]] = []
     invoke_calls: list[dict[str, Any]] = []
 
@@ -153,10 +153,10 @@ def test_app_renders_models_streams_qa_and_toggles_non_streaming(
     assert at.session_state["messages"] == []
 
 
-def test_app_uses_rag_corpus_context_and_records_sources(
-    monkeypatch: pytest.MonkeyPatch,
+def test_app_reloads_persisted_rag_across_fresh_session_and_clears_kb(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    _default_settings(monkeypatch)
+    settings = _default_settings(monkeypatch, tmp_path)
     captured_context: list[str] = []
 
     monkeypatch.setattr(
@@ -171,20 +171,21 @@ def test_app_uses_rag_corpus_context_and_records_sources(
 
     monkeypatch.setattr(ollama_service, "stream_answer", fake_stream_answer)
 
-    corpus = rag_service.index_uploaded_files(
+    # Persist a document to disk beforehand (simulating an earlier session before browser refresh)
+    rag_service.ingest_and_persist_files(
         [("notes.md", b"Ollama runs LLMs locally on port 11434.")],
+        db_path=settings.rag_db_path,
+        persist_directory=settings.rag_chroma_dir,
         base_url="http://localhost:11434",
     )
 
-    at = AppTest.from_file(APP_PATH, default_timeout=10)
-    at.session_state["rag_corpus"] = corpus
-    at.session_state["rag_enabled"] = True
-    at.run()
+    # Brand-new AppTest session (like pressing F5 in browser) automatically loads from SQLite
+    at = AppTest.from_file(APP_PATH, default_timeout=10).run()
+    assert not at.exception
+    assert at.session_state["rag_corpus"] is not None
+    assert at.session_state["rag_corpus"].file_names == ("notes.md",)
 
-    at.session_state["rag_corpus"] = corpus
-    at.session_state["rag_enabled"] = True
     at.chat_input[0].set_value("Which port does Ollama use?").run()
-
     assert not at.exception
     assert len(captured_context) == 1
     assert "11434" in captured_context[0]
@@ -192,11 +193,25 @@ def test_app_uses_rag_corpus_context_and_records_sources(
     assert len(assistant_msg["sources"]) == 1
     assert assistant_msg["sources"][0]["label"] == "notes.md"
 
+    # Clicking "Clear Knowledge Base" removes persisted documents from disk and session
+    clear_kb_btn = [b for b in at.sidebar.button if b.label == "Clear Knowledge Base"][0]
+    clear_kb_btn.click().run()
+    assert not at.exception
+    assert at.session_state["rag_corpus"] is None
+    assert (
+        rag_service.load_persisted_corpus(
+            db_path=settings.rag_db_path,
+            persist_directory=settings.rag_chroma_dir,
+            base_url="http://localhost:11434",
+        )
+        is None
+    )
+
 
 def test_app_shows_error_and_manual_input_when_ollama_unreachable(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    _default_settings(monkeypatch)
+    _default_settings(monkeypatch, tmp_path)
     monkeypatch.setattr(
         ollama_service,
         "fetch_installed_models",
@@ -217,9 +232,9 @@ def test_app_shows_error_and_manual_input_when_ollama_unreachable(
 
 
 def test_app_handles_streaming_exception_gracefully(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    _default_settings(monkeypatch)
+    _default_settings(monkeypatch, tmp_path)
     monkeypatch.setattr(
         ollama_service,
         "fetch_installed_models",
