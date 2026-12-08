@@ -12,6 +12,7 @@ dependencies = [
     "streamlit>=1.68.0",
     "langchain-ollama>=1.2.0",
     "langchain-core>=1.9.1",
+    "langchain-chroma>=1.2.0",
     "langchain-text-splitters>=1.2.0",
     "python-dotenv>=1.2.0",
     "pypdf>=7.3.0",
