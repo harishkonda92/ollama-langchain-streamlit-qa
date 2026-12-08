@@ -11,7 +11,7 @@ import streamlit as st
 from ollama_qa import config
 from ollama_qa.services import ollama_service, rag_service
 from ollama_qa.ui.sidebar import SidebarSelection, render_sidebar
-from ollama_qa.ui.state import get_cached_chat_model, init_session_state
+from ollama_qa.ui.state import get_cached_chat_model, get_chat_store, init_session_state
 
 
 def format_stats_caption(stats: dict[str, Any]) -> str:
@@ -145,6 +145,43 @@ def _generate_assistant_reply(
     return answer_text, stats_payload
 
 
+def _render_archived_view(archived_chat_id: str, settings: config.AppSettings) -> None:
+    """Render an archived conversation and its archived RAG documents in read-only mode."""
+    chat_store = get_chat_store(settings)
+    session = chat_store.get_chat(archived_chat_id)
+    if session is None:
+        st.session_state.viewing_archived_chat_id = None
+        st.rerun()
+        return
+
+    archived_docs = rag_service.list_chat_documents(
+        db_path=settings.rag_db_path,
+        chat_id=archived_chat_id,
+        include_archived=True,
+    )
+    docs_summary = (
+        ", ".join(f"`{doc.filename}` ({doc.chunk_count} chunks)" for doc in archived_docs)
+        if archived_docs
+        else "None"
+    )
+    st.info(
+        f"Viewing archived chat: **{session.title}** (read-only)\n\n"
+        f"Archived RAG documents: {docs_summary}"
+    )
+    if st.button("Return to Active Chat"):
+        st.session_state.viewing_archived_chat_id = None
+        st.rerun()
+
+    archived_messages = chat_store.load_messages(archived_chat_id)
+    for message in archived_messages:
+        with st.chat_message(message["role"]):
+            st.markdown(message["content"])
+            if message["role"] == "assistant":
+                render_message_extras(message)
+
+    st.chat_input("Restore this archived chat from the sidebar to continue...", disabled=True)
+
+
 def run_app() -> None:
     """Run the Streamlit Ollama Q&A assistant application."""
     st.set_page_config(
@@ -158,11 +195,17 @@ def run_app() -> None:
     selection = render_sidebar(settings)
 
     st.title("Local Ollama Q&A Assistant")
+
+    viewing_archived_id = st.session_state.get("viewing_archived_chat_id")
+    if viewing_archived_id:
+        _render_archived_view(str(viewing_archived_id), settings)
+        return
+
     model_label = selection.model or "none selected"
     mode_label = "Streaming" if selection.stream_enabled else "Standard"
     rag_label = " • RAG: On" if selection.use_rag else ""
     st.caption(
-        f"LangChain + Ollama • Model: `{model_label}` • "
+        f"Chat: **{selection.chat_title}** • Model: `{model_label}` • "
         f"Temperature: `{selection.temperature:.2f}` • {mode_label}{rag_label}"
     )
 
@@ -185,7 +228,11 @@ def run_app() -> None:
 
     if question:
         prior_history = list(st.session_state.messages)
-        st.session_state.messages.append({"role": "user", "content": question})
+        user_record: dict[str, Any] = {"role": "user", "content": question}
+        st.session_state.messages.append(user_record)
+
+        chat_store = get_chat_store(settings)
+        chat_store.append_message(selection.chat_id, role="user", content=question)
 
         with st.chat_message("user"):
             st.markdown(question)
@@ -222,11 +269,17 @@ def run_app() -> None:
                 answer_text = ""
 
         if answer_text:
-            st.session_state.messages.append(
-                {
-                    "role": "assistant",
-                    "content": answer_text,
-                    "stats": stats_payload,
-                    "sources": sources_payload,
-                }
+            assistant_record: dict[str, Any] = {
+                "role": "assistant",
+                "content": answer_text,
+                "stats": stats_payload,
+                "sources": sources_payload,
+            }
+            st.session_state.messages.append(assistant_record)
+            chat_store.append_message(
+                selection.chat_id,
+                role="assistant",
+                content=answer_text,
+                stats=stats_payload,
+                sources=sources_payload,
             )
